@@ -32,11 +32,11 @@ from typing import Any
 
 import voluptuous as vol
 from ring_doorbell.webrtcstream import RingWebRtcMessage
+from webrtc_models import RTCIceCandidateInit
 
 from homeassistant.components.camera import (
     Camera,
     CameraEntityFeature,
-    RTCIceCandidateInit,
     WebRTCAnswer,
     WebRTCCandidate,
     WebRTCError,
