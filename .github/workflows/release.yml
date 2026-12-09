@@ -1,0 +1,52 @@
+name: Release
+
+# Publishes the GitHub release (the one HACS offers as an update) when a version
+# tag is pushed, so a release needs no browser and no personal token:
+#
+#   git tag -a vX.Y.Z -F notes.md   # 1st line: release title; after a blank line: the notes (Markdown)
+#   git push origin vX.Y.Z
+#
+# The tag must match "version" in manifest.json. A lightweight tag (no message)
+# gets the tag as title and GitHub's generated notes.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches manifest.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(jq -r .version custom_components/*/manifest.json)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match manifest.json version $version"
+            exit 1
+          fi
+
+      - name: Create the release from the tag annotation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Read the annotation through the API: actions/checkout turns an
+          # annotated tag into a lightweight one, losing its message.
+          ref=$(gh api "repos/$REPO/git/ref/tags/$TAG")
+          if [ "$(jq -r .object.type <<<"$ref")" = tag ]; then
+            message=$(gh api "repos/$REPO/git/tags/$(jq -r .object.sha <<<"$ref")" --jq .message)
+            title=$(head -n 1 <<<"$message")
+            tail -n +2 <<<"$message" | sed '/./,$!d' > notes.md
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$title" --notes-file notes.md
+          else
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --generate-notes
+          fi
