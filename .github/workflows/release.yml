@@ -3,7 +3,10 @@ name: Release
 # Publishes the GitHub release (the one HACS offers as an update) when a version
 # tag is pushed, so a release needs no browser and no personal token:
 #
-#   git tag -a vX.Y.Z -F notes.md   # 1st line: release title; after a blank line: the notes (Markdown)
+#   git tag -a vX.Y.Z --cleanup=verbatim -F notes.md   # 1st line: release title; after a blank line: the notes (Markdown)
+#
+# --cleanup=verbatim keeps Markdown headings: by default git drops every line
+# starting with "#" from a tag message, taking it for a comment.
 #   git push origin vX.Y.Z
 #
 # The tag must match "version" in manifest.json. A lightweight tag (no message)
