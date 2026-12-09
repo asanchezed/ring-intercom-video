@@ -93,6 +93,16 @@ SNAPSHOT_RECV_TIMEOUT = 1        # Snapshot: poll signaling often, short recv ta
 SNAPSHOT_CLOSE_TIMEOUT = 1.5     # Max wait for pc.close() teardown
 SNAPSHOT_FRAME_TIMEOUT = 5       # Max wait for a single frame
 
+# Snapshot cache fed by a recording: skip the camera's warm-up. When the session
+# connects within ~1 s of a ding, the first ~0.8 s the device sends decode to
+# garbage — half-grey/half-noise frames and flat grey fills — before the picture
+# settles, and the first decoded frame used to become the first snapshot.
+SNAPSHOT_WARMUP_STABLE_FRAMES = 3   # Consecutive good frames before caching
+SNAPSHOT_WARMUP_MAX_SECONDS = 3     # Then cache whatever arrives, settled or not
+SNAPSHOT_WARMUP_FLAT_STD = 2.0      # Top or bottom half this uniform = decoder fill
+SNAPSHOT_WARMUP_NOISE = 12.0        # Mean |Δ| between neighbour pixels above = noise
+SNAPSHOT_WARMUP_MAX_CHANGE = 15.0   # Mean |Δ| vs the previous frame above = not settled
+
 # Server-side clip recording settings
 RECORD_DEFAULT_DURATION = 20     # Default clip length (seconds)
 RECORD_MAX_DURATION = 300        # Max clip length accepted by the service
@@ -177,6 +187,57 @@ async def _set_local_description(pc, offer) -> None:
     finally:
         _ICE_ROUTED_ONLY.reset(token)
     _LOGGER.debug("ICE gathering took %.2f s", time.monotonic() - start)
+
+
+class _VideoWarmup:
+    """Tell when a session's video has settled after the camera's warm-up.
+
+    A frame counts as good when neither half of it is a flat fill, it is not
+    noise, and it barely differs from the previous frame. The video has
+    settled after SNAPSHOT_WARMUP_STABLE_FRAMES good frames in a row, or once
+    SNAPSHOT_WARMUP_MAX_SECONDS have passed since the first frame (so a scene
+    that never passes the checks still gets snapshots). Frames are measured on
+    a 160×128 grey thumbnail: under a millisecond each, and only during the
+    warm-up.
+    """
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self.stable = False
+        self._start: float | None = None
+        self._streak = 0
+        self._prev = None
+
+    def elapsed(self, now: float) -> float:
+        return 0.0 if self._start is None else now - self._start
+
+    def settled(self, frame, now: float) -> bool:
+        import numpy as np
+
+        self.frames += 1
+        if self._start is None:
+            self._start = now
+        try:
+            grey = frame.reformat(width=160, height=128, format="gray").to_ndarray()
+        except Exception:  # noqa: BLE001 — can't measure: don't hold snapshots back
+            return True
+        grey = grey.astype(np.int16)
+        half = grey.shape[0] // 2
+        good = (
+            grey[:half].std() >= SNAPSHOT_WARMUP_FLAT_STD
+            and grey[half:].std() >= SNAPSHOT_WARMUP_FLAT_STD
+            and np.abs(np.diff(grey, axis=1)).mean() <= SNAPSHOT_WARMUP_NOISE
+            and (
+                self._prev is None
+                or np.abs(grey - self._prev).mean() <= SNAPSHOT_WARMUP_MAX_CHANGE
+            )
+        )
+        self._streak = self._streak + 1 if good else 0
+        self._prev = grey
+        if self._streak >= SNAPSHOT_WARMUP_STABLE_FRAMES:
+            self.stable = True
+            return True
+        return now - self._start >= SNAPSHOT_WARMUP_MAX_SECONDS
 
 
 # Built lazily so importing this module never pulls in aiortc/av (the browser
@@ -882,13 +943,25 @@ class RingIntercomCamera(Camera):
 
         Runs while a recording is active so async_camera_image() can serve
         fresh frames without opening a second WebRTC session to the device.
-        Exits when the track ends or the task is cancelled.
+        The camera's warm-up frames are skipped (_VideoWarmup), so the first
+        cached image is a real picture. Exits when the track ends or the task
+        is cancelled.
         """
         last_encode = 0.0
+        warmup: _VideoWarmup | None = _VideoWarmup()
         try:
             while True:
                 frame = await track.recv()
                 now = time.time()
+                if warmup is not None:
+                    if not warmup.settled(frame, now):
+                        continue
+                    _LOGGER.debug(
+                        "%s: video settled after %d frames (%.2f s)%s",
+                        self._device.name, warmup.frames, warmup.elapsed(now),
+                        "" if warmup.stable else " — warm-up limit reached",
+                    )
+                    warmup = None
                 if now - last_encode < 1.0:
                     continue
                 last_encode = now
