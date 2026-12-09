@@ -21,9 +21,11 @@ Three modes of operation:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fractions
 import logging
 import os
+import socket
 import tempfile
 import time
 from functools import partial
@@ -108,6 +110,74 @@ PLAY_MAX_TIMEOUT = 300           # Upper bound accepted by the services
 # gain boost is applied by default. Hard-clipped to s16 full scale.
 AUDIO_DEFAULT_GAIN = 6.0         # Default volume multiplier for say/play_media
 AUDIO_MAX_GAIN = 32.0            # Upper bound accepted by the services
+
+# ICE gathering. aiortc queries its default STUN server from every local
+# interface, and aioice waits up to 5 s for an answer on each one. A Home
+# Assistant container attached to several Docker networks (macvlan + overlays +
+# docker_gwbridge) reaches the internet through only one of them, so every
+# server-side session (snapshot, record, play/say) spent ~5 s gathering before
+# signaling could even start: the first frame of a ding came ~6 s after the
+# ding. Gathering only from the interface(s) that route to the internet takes
+# ~20 ms and keeps the candidates that matter (that host address and its
+# server-reflexive one). Scoped with a ContextVar so other aiortc users in the
+# same process keep aioice's default behaviour.
+_ICE_ROUTED_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ring_intercom_camera_ice_routed_only", default=False
+)
+_ICE_PATCHED = False
+# Public addresses used only to ask the kernel which local address would route
+# there (connecting a UDP socket sends no packet).
+_ROUTE_PROBES = ((socket.AF_INET, "8.8.8.8"), (socket.AF_INET6, "2001:4860:4860::8888"))
+
+
+def _routed_addresses() -> set[str]:
+    """Local addresses the host would use to reach the internet (IPv4 and IPv6)."""
+    found: set[str] = set()
+    for family, target in _ROUTE_PROBES:
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 53))
+                found.add(sock.getsockname()[0])
+        except OSError:
+            pass
+    return found
+
+
+def _patch_ice_gathering() -> None:
+    """Make aioice gather only from routed interfaces while _ICE_ROUTED_ONLY is set."""
+    global _ICE_PATCHED
+    if _ICE_PATCHED:
+        return
+    try:
+        import aioice.ice as aioice_ice
+    except ImportError:
+        return
+    original = aioice_ice.get_host_addresses
+
+    def get_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
+        addresses = original(use_ipv4, use_ipv6)
+        if not _ICE_ROUTED_ONLY.get():
+            return addresses
+        routed = _routed_addresses()
+        # Never leave aioice without candidates: fall back to every address
+        # when no route could be determined.
+        return [a for a in addresses if a in routed] or addresses
+
+    aioice_ice.get_host_addresses = get_host_addresses
+    _ICE_PATCHED = True
+
+
+async def _set_local_description(pc, offer) -> None:
+    """pc.setLocalDescription(), gathering ICE only from routed interfaces."""
+    _patch_ice_gathering()
+    token = _ICE_ROUTED_ONLY.set(True)
+    start = time.monotonic()
+    try:
+        await pc.setLocalDescription(offer)
+    finally:
+        _ICE_ROUTED_ONLY.reset(token)
+    _LOGGER.debug("ICE gathering took %.2f s", time.monotonic() - start)
+
 
 # Built lazily so importing this module never pulls in aiortc/av (the browser
 # live-stream path needs neither). Cached after first use.
@@ -907,7 +977,7 @@ class RingIntercomCamera(Camera):
         else:
             pc.addTransceiver("audio", direction="recvonly")
         offer = await pc.createOffer()
-        await pc.setLocalDescription(offer)
+        await _set_local_description(pc, offer)
         if audio_out_track is not None:
             _LOGGER.debug(
                 "[audio-diag] SDP OFFER (audio_out):\n%s", pc.localDescription.sdp
